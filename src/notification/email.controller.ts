@@ -1,6 +1,14 @@
-import { Controller, Post, Body, HttpCode, HttpStatus } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Body,
+  HttpCode,
+  HttpStatus,
+  UseGuards,
+} from '@nestjs/common';
 import { EmailService } from './email.service';
 import { IsEmail, IsString, IsOptional, MinLength } from 'class-validator';
+import { JwtAdminGuard } from '../user/guards/jwt-admin.guard';
 
 export class SendEmailDto {
   @IsOptional()
@@ -49,11 +57,14 @@ export class EmailController {
    *   "created_at": "2026-07-24T..."
    * }
    */
+  // 🔒 Admin-only: mencegah open relay. Dulu endpoint ini tanpa guard sehingga
+  // siapa pun bisa kirim email dari @anandam.id (phishing/spam/domain blacklist).
+  // Client-supplied `from` juga diabaikan — selalu pakai pengirim default server.
   @Post('send')
+  @UseGuards(JwtAdminGuard)
   @HttpCode(HttpStatus.OK)
   async sendEmail(@Body() dto: SendEmailDto) {
     const { data, error } = await this.emailService.send({
-      from: dto.from,
       to: dto.to,
       subject: dto.subject,
       html: dto.html,

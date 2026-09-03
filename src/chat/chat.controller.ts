@@ -6,10 +6,10 @@ import {
   Param,
   Patch,
   Query,
+  Req,
+  UseGuards,
   UseInterceptors,
   UploadedFile,
-  Headers,
-  UnauthorizedException,
   BadRequestException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -19,9 +19,9 @@ import { extname } from 'path';
 import { ChatService } from './chat.service';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { ChatGateway } from './chat.gateway';
-import { JwtService } from '@nestjs/jwt';
+import { JwtAuthenticatedGuard } from '../auth/guards/jwt.guards';
 
-// Hanya izinkan JPG, PNG, PDF
+// Hanya izinkan JPG, PNG, PDF — mimetype DAN ekstensi harus cocok
 const ALLOWED_MIMETYPES = ['image/jpeg', 'image/png', 'application/pdf'];
 const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.pdf'];
 
@@ -33,7 +33,7 @@ const fileFilter = (
 ) => {
   const ext = extname(file.originalname).toLowerCase();
   if (
-    !ALLOWED_MIMETYPES.includes(file.mimetype) &&
+    !ALLOWED_MIMETYPES.includes(file.mimetype) ||
     !ALLOWED_EXTENSIONS.includes(ext)
   ) {
     return cb(
@@ -72,61 +72,60 @@ export class ChatController {
   constructor(
     private readonly chatService: ChatService,
     private readonly chatGateway: ChatGateway, // 🔥 Inject Gateway di sini
-    private readonly jwtService: JwtService,
   ) {}
 
+  // 🔒 Semua endpoint chat butuh JWT valid (buyer ATAU admin).
+  // Owner/role check dilakukan di ChatService (req.user tidak bisa dipalsukan).
+
+  @UseGuards(JwtAuthenticatedGuard)
   @Post('room')
-  getOrCreateRoom(@Body('buyer_id') buyerId: string) {
-    return this.chatService.getOrCreateRoom(buyerId);
+  getOrCreateRoom(@Body('buyer_id') buyerId: string, @Req() req: any) {
+    return this.chatService.getOrCreateRoom(buyerId, req.user);
   }
 
+  @UseGuards(JwtAuthenticatedGuard)
   @Get('rooms')
-  findAllRooms(@Headers('authorization') authHeader?: string) {
-    let payload: any = null;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split(' ')[1];
-      try {
-        payload = this.jwtService.verify(token);
-      } catch (err) {
-        throw new UnauthorizedException('Invalid token');
-      }
-    } else {
-      throw new UnauthorizedException('Token required');
-    }
-    return this.chatService.findAllRooms(payload);
+  findAllRooms(@Req() req: any) {
+    return this.chatService.findAllRooms(req.user);
   }
 
+  @UseGuards(JwtAuthenticatedGuard)
   @Get('room/:roomId/messages')
   getMessages(
+    @Req() req: any,
     @Param('roomId') roomId: string,
     @Query('cursor') cursor?: string,
     @Query('limit') limit?: string,
   ) {
     const take = limit ? parseInt(limit, 10) : 20;
-    return this.chatService.getMessages(roomId, cursor, take);
+    return this.chatService.getMessagesForUser(roomId, req.user, cursor, take);
   }
 
+  @UseGuards(JwtAuthenticatedGuard)
   @Patch('room/:roomId/read/admin')
-  markAsReadAdmin(@Param('roomId') roomId: string) {
-    return this.chatService.markRoomAsReadAdmin(roomId);
+  markAsReadAdmin(@Req() req: any, @Param('roomId') roomId: string) {
+    return this.chatService.markRoomAsReadAdmin(roomId, req.user);
   }
 
+  @UseGuards(JwtAuthenticatedGuard)
   @Patch('room/:roomId/read/buyer')
-  markAsReadBuyer(@Param('roomId') roomId: string) {
-    return this.chatService.markRoomAsReadBuyer(roomId);
+  markAsReadBuyer(@Req() req: any, @Param('roomId') roomId: string) {
+    return this.chatService.markRoomAsReadBuyer(roomId, req.user);
   }
 
   // 🔥 Fungsi sendMessage HANYA SATU dan sudah dilengkapi Gateway
+  @UseGuards(JwtAuthenticatedGuard)
   @Post('message')
   @UseInterceptors(FileInterceptor('media', chatMediaUpload))
   async sendMessage(
+    @Req() req: any,
     @Body() dto: CreateMessageDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
     const mediaUrl = file ? `/uploads/chat-media/${file.filename}` : null;
 
-    // 1. Simpan ke PostgreSQL
-    const savedMessage = await this.chatService.saveMessage(dto, mediaUrl);
+    // 1. Simpan ke PostgreSQL — sender_id diambil dari token, bukan dari body
+    const savedMessage = await this.chatService.saveMessage(dto, mediaUrl, req.user);
 
     // 2. Broadcast secara Real-Time via WebSocket
     this.chatGateway.broadcastNewMessage(dto.room_id, savedMessage);

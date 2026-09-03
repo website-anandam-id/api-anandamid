@@ -24,6 +24,7 @@ async function bootstrap() {
   app.use(
     helmet({
       crossOriginResourcePolicy: { policy: 'cross-origin' },
+      contentSecurityPolicy: isProduction ? undefined : false, // Prevent CSP blocking in local dev
     }),
   );
 
@@ -37,6 +38,8 @@ async function bootstrap() {
   const allowedOrigins = [
     'http://localhost:5173',
     'http://localhost:5174',
+    'http://192.168.1.15:5173',
+    'http://192.168.1.15:5174',
     'http://192.168.1.178:5173',
     'http://192.168.1.178:5174',
     'https://staging.anandam.id',
@@ -46,18 +49,24 @@ async function bootstrap() {
     'https://fe-ecommerce-anandam-id.pages.dev',
   ];
 
+  // 🔒 CORS — strict allowlist only.
+  // No wildcard fallback, no suffix matching (blocks spoofed origins like
+  // https://evil-anandam.id) — only exact entries or anchored full subdomains.
+  const ANANDAM_DOMAIN_RE =
+    /^https:\/\/(?:[a-z0-9-]+\.)*(?:anandam\.id|anandamcomputer\.com)$/;
+
   app.enableCors({
     origin: (origin, callback) => {
-      if (
-        !origin ||
-        allowedOrigins.includes(origin) ||
-        origin.endsWith('.anandam.id') ||
-        origin.endsWith('.anandamcomputer.com')
-      ) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        // Non-browser clients (curl, mobile, server-to-server) send no Origin.
         callback(null, true);
-      } else {
-        callback(null, true); // Fallback allow for development flexibility
+        return;
       }
+      if (ANANDAM_DOMAIN_RE.test(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error('CORS: origin not allowed'));
     },
     credentials: true,
   });
@@ -98,9 +107,11 @@ async function bootstrap() {
         },
         'JWT-auth',
       )
-      .addServer('http://localhost:3030/api/v1', 'Local')
-      .addServer('https://staging.anandam.id/api/v1', 'Staging')
-      .addServer('https://anandam.id/api/v1', 'Production')
+      // 🟢 FIX: Do NOT include /api/v1 here because setGlobalPrefix('api/v1') already handles it.
+      .addServer('http://localhost:3030', 'Local (localhost)')
+      .addServer('http://192.168.1.15:3030', 'Local (LAN PC)')
+      .addServer('https://staging.anandam.id', 'Staging')
+      .addServer('https://anandam.id', 'Production')
       .build();
 
     const doc = SwaggerModule.createDocument(app, config);

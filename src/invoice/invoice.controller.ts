@@ -28,7 +28,11 @@ export class InvoiceController {
     @Param('orderId') orderId: string,
     @Req() req: any,
   ) {
-    const invoice = await this.invoiceService.getInvoiceByOrderId(orderId);
+    // 🔒 Hanya pemilik order yang boleh melihat invoice (req.user.id scope).
+    const invoice = await this.invoiceService.getInvoiceByOrderId(
+      orderId,
+      req.user.id,
+    );
     return {
       success: true,
       data: invoice,
@@ -45,7 +49,11 @@ export class InvoiceController {
     @Req() req: any,
     @Res() res: Response,
   ) {
-    const invoice = await this.invoiceService.getInvoiceByOrderId(orderId);
+    // 🔒 Sama seperti di atas: hanya pemilik order.
+    const invoice = await this.invoiceService.getInvoiceByOrderId(
+      orderId,
+      req.user.id,
+    );
     const filePath = await this.invoiceService.getPdfPath(invoice);
 
     const filename = `${invoice.invoice_number.replace(/\//g, '-')}.pdf`;

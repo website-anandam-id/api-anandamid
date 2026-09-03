@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, LessThan, In, Not, IsNull } from 'typeorm';
@@ -24,14 +25,64 @@ export class ChatService {
     private userRepository: Repository<User>,
   ) {}
 
+  /**
+   * Identitas dari JWT (tidak bisa dipalsukan client):
+   * admin token → { sub, username, role: 'ADMIN' }
+   * buyer token  → { sub, email, role: 'USER' }
+   */
+  private getActorId(userPayload: any): string | undefined {
+    return userPayload?.sub || userPayload?.id;
+  }
+
+  private isAdminActor(userPayload: any): boolean {
+    return (
+      userPayload?.role === 'ADMIN' ||
+      typeof userPayload?.username === 'string'
+    );
+  }
+
+  private async getRoomOrThrow(roomId: string): Promise<ChatRoom> {
+    const room = await this.roomRepository.findOne({
+      where: { id: roomId },
+    });
+    if (!room) {
+      throw new NotFoundException('Chat room not found');
+    }
+    return room;
+  }
+
+  /** Pembeli hanya bisa akses room miliknya; admin boleh akses semua room. */
+  private async assertRoomAccess(
+    room: ChatRoom,
+    userPayload: any,
+  ): Promise<void> {
+    if (this.isAdminActor(userPayload)) return;
+    const actorId = this.getActorId(userPayload);
+    if (!actorId || room.buyer_id !== actorId) {
+      throw new ForbiddenException('Akses ditolak!');
+    }
+  }
+
   // 1. Inisialisasi atau ambil room user
-  async getOrCreateRoom(buyerId: string) {
+  async getOrCreateRoom(buyerId: string, userPayload: any) {
+    const isAdmin = this.isAdminActor(userPayload);
+    const actorId = this.getActorId(userPayload);
+
+    // Buyer tidak boleh membuka/membuat room atas nama buyer lain.
+    const targetBuyerId = isAdmin
+      ? buyerId || actorId
+      : actorId;
+
+    if (!targetBuyerId) {
+      throw new BadRequestException('buyer_id wajib diisi');
+    }
+
     let room = await this.roomRepository.findOne({
-      where: { buyer_id: buyerId },
+      where: { buyer_id: targetBuyerId },
     });
 
     if (!room) {
-      room = this.roomRepository.create({ buyer_id: buyerId });
+      room = this.roomRepository.create({ buyer_id: targetBuyerId });
       await this.roomRepository.save(room);
     }
     return room;
@@ -39,14 +90,7 @@ export class ChatService {
 
   // 2. Ambil list room untuk Dashboard Admin atau User
   async findAllRooms(userPayload: any) {
-    // Admin payload: { sub, username }
-    // User payload: { sub, email, role: 'USER' }
-    const isAdmin =
-      userPayload?.username !== undefined ||
-      userPayload?.role === 'admin' ||
-      (userPayload?.role !== 'USER' && !userPayload?.email);
-
-    if (isAdmin) {
+    if (this.isAdminActor(userPayload)) {
       // Admin: ambil semua room yang sudah memiliki pesan beserta nama pembeli
       const rooms = await this.roomRepository.find({
         where: { last_message_at: Not(IsNull()) },
@@ -67,7 +111,10 @@ export class ChatService {
       }));
     } else {
       // Jika user biasa, ambil hanya room miliknya
-      const userId = userPayload?.sub || userPayload?.id;
+      const userId = this.getActorId(userPayload);
+      if (!userId) {
+        throw new ForbiddenException('Akses ditolak!');
+      }
       const rooms = await this.roomRepository.find({
         where: { buyer_id: userId },
         order: { last_message_at: 'DESC' },
@@ -81,13 +128,18 @@ export class ChatService {
   }
 
   // 3. Simpan pesan (TEXT atau MEDIA)
-  async saveMessage(dto: CreateMessageDto, mediaUrl?: string | null) {
-    const room = await this.roomRepository.findOne({
-      where: { id: dto.room_id },
-    });
+  async saveMessage(
+    dto: CreateMessageDto,
+    mediaUrl: string | null | undefined,
+    userPayload: any,
+  ) {
+    const room = await this.getRoomOrThrow(dto.room_id);
+    await this.assertRoomAccess(room, userPayload);
 
-    if (!room) {
-      throw new NotFoundException('Chat room not found');
+    // 🔒 sender_id SELALU dari JWT — jangan percaya body request.
+    const senderId = this.getActorId(userPayload);
+    if (!senderId) {
+      throw new ForbiddenException('Akses ditolak!');
     }
 
     // 🔥 Untuk IMAGE type: simpan caption di content + image URL menggunakan separator khusus
@@ -112,7 +164,7 @@ export class ChatService {
 
     const message = this.messageRepository.create({
       room,
-      sender_id: dto.sender_id,
+      sender_id: senderId,
       message_type: messageType,
       content: finalContent, // Sekarang finalContent murni bertipe 'string'
       product_id: dto.product_id || null,
@@ -126,7 +178,7 @@ export class ChatService {
     room.last_message_at = new Date();
 
     // Logika unread count: Jika pengirim adalah pembeli, tambah unread admin
-    if (dto.sender_id === room.buyer_id) {
+    if (senderId === room.buyer_id) {
       room.unread_count_admin += 1;
     } else {
       room.unread_count_buyer += 1;
@@ -142,8 +194,16 @@ export class ChatService {
     return fullyLoadedMessage;
   }
 
-  // 4. Ambil pesan dengan Cursor-Based Pagination
-  async getMessages(roomId: string, cursorId?: string, limit: number = 20) {
+  // 4. Ambil pesan dengan Cursor-Based Pagination (hanya room milik sendiri / admin)
+  async getMessagesForUser(
+    roomId: string,
+    userPayload: any,
+    cursorId?: string,
+    limit: number = 20,
+  ) {
+    const room = await this.getRoomOrThrow(roomId);
+    await this.assertRoomAccess(room, userPayload);
+
     const whereCondition: any = { room: { id: roomId } };
 
     if (cursorId) {
@@ -162,13 +222,21 @@ export class ChatService {
   }
 
   // 5. Reset unread count saat admin membuka chat
-  async markRoomAsReadAdmin(roomId: string) {
+  async markRoomAsReadAdmin(roomId: string, userPayload: any) {
+    if (!this.isAdminActor(userPayload)) {
+      throw new ForbiddenException('Akses ditolak! Hanya admin.');
+    }
     await this.roomRepository.update(roomId, { unread_count_admin: 0 });
     return { message: 'Room marked as read by admin' };
   }
 
   // 6. Reset unread count saat buyer membuka chat
-  async markRoomAsReadBuyer(roomId: string) {
+  async markRoomAsReadBuyer(roomId: string, userPayload: any) {
+    const room = await this.getRoomOrThrow(roomId);
+    const actorId = this.getActorId(userPayload);
+    if (!actorId || room.buyer_id !== actorId) {
+      throw new ForbiddenException('Akses ditolak!');
+    }
     await this.roomRepository.update(roomId, { unread_count_buyer: 0 });
     return { message: 'Room marked as read by buyer' };
   }

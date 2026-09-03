@@ -66,4 +66,15 @@ export class User {
 
     @Column({ type: 'timestamp', nullable: true })
     whatsapp_otp_expires: Date | null;
+
+    /** 🔒 MED-03: counter percobaan OTP salah (lockout setelah 5x). */
+    @Column({ type: 'int', default: 0 })
+    whatsapp_otp_attempts: number;
+
+    /**
+     * 🔒 Channel tempat OTP aktif dikirim: 'email' | 'whatsapp' | null (legacy).
+     * null = OTP lama sebelum fitur dual-channel (dianggap whatsapp).
+     */
+    @Column({ type: 'varchar', length: 10, nullable: true })
+    otp_channel: string | null;
 }

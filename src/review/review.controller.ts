@@ -21,6 +21,11 @@ import { JwtUserGuard } from '../user/guards/jwt-user.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt.guards';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
+import { BadRequestException } from '@nestjs/common';
+
+// 🔒 Hanya file gambar raster; SVG diblok (stored XSS) & mimetype harus cocok dgn ekstensi.
+const ALLOWED_MIMETYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
 
 @ApiTags('Reviews')
 @Controller('reviews')
@@ -60,6 +65,25 @@ export class ReviewController {
         },
       }),
       limits: { fileSize: 5 * 1024 * 1024 }, // 5MB per file
+      fileFilter: (
+        req: any,
+        file: Express.Multer.File,
+        cb: (error: any, accept: boolean) => void,
+      ) => {
+        const ext = extname(file.originalname).toLowerCase();
+        if (
+          !ALLOWED_MIMETYPES.includes(file.mimetype) ||
+          !ALLOWED_EXTENSIONS.includes(ext)
+        ) {
+          return cb(
+            new BadRequestException(
+              'Hanya file gambar JPG, PNG, WEBP, atau GIF yang diperbolehkan',
+            ),
+            false,
+          );
+        }
+        cb(null, true);
+      },
     }),
   )
   async create(

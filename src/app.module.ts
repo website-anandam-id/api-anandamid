@@ -37,6 +37,7 @@ import { NotificationModule } from './notification/notification.module';
 import { InvoiceModule } from './invoice/invoice.module';
 import { TaxInvoiceModule } from './tax-invoice/tax-invoice.module';
 import { EventModule } from './event/event.module';
+import { SalesStatusModule } from './sales-status/sales-status.module';
 
 @Module({
   imports: [
@@ -63,6 +64,7 @@ import { EventModule } from './event/event.module';
     ImageDownloadModule,
     ContactModule,
     TiktokModule,
+    SalesStatusModule,
     UserModule,
     CartModule,
     OrderModule,

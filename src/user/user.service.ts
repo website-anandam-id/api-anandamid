@@ -19,11 +19,83 @@ import { Voucher, VoucherType } from '../voucher/entities/voucher.entity';
 import { WhatsappService } from '../notification/whatsapp.service';
 import { RegisterDto } from './dto/register.dto';
 import { GoogleRegisterPhoneDto } from './dto/google-register-phone.dto';
+import { OtpChannel, DEFAULT_OTP_CHANNEL } from './otp-channel';
+
+/** Resolve channel dari request; jika kosong → email (No. 1), kecuali body
+ *  hanya membawa phone (kompatibilitas lama → whatsapp). */
+export function resolveOtpChannel(
+  channel?: string,
+  hasEmail?: boolean,
+): OtpChannel {
+  if (channel === 'whatsapp' || channel === OtpChannel.WHATSAPP) {
+    return OtpChannel.WHATSAPP;
+  }
+  if (channel === 'email' || channel === OtpChannel.EMAIL) {
+    return OtpChannel.EMAIL;
+  }
+  // channel tidak dikirim → default email, tapi pertahankan perilaku lama
+  // untuk caller lama yang hanya mengirim phone_number (WhatsApp).
+  if (hasEmail === false) {
+    return OtpChannel.WHATSAPP;
+  }
+  return DEFAULT_OTP_CHANNEL;
+}
 
 @Injectable()
 export class UserService {
+  /** 🔒 MED-03: batas percobaan OTP sebelum kode dibatalkan. */
+  private static readonly MAX_OTP_ATTEMPTS = 5;
+
   private readonly logger = new Logger(UserService.name);
   private googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+
+  // ================= OTP UTILS (dual channel: email No.1 / whatsapp No.2) =================
+
+  /** Set OTP baru + reset attempt counter + tandai channel pengiriman. */
+  private setNewOtp(user: User, channel: OtpChannel): string {
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    user.whatsapp_otp = code;
+    user.whatsapp_otp_expires = new Date(Date.now() + 5 * 60 * 1000); // 5 menit
+    user.whatsapp_otp_attempts = 0;
+    user.otp_channel = channel;
+    return code;
+  }
+
+  /** Kirim OTP sesuai channel: email → SMTP, whatsapp → FONTE. */
+  private async deliverOtp(
+    user: User,
+    code: string,
+    channel: OtpChannel,
+  ): Promise<boolean> {
+    if (channel === OtpChannel.EMAIL) {
+      if (!user.email) return false;
+      try {
+        const { error } = await this.emailService.send({
+          to: user.email,
+          subject: 'Kode OTP Verifikasi Anandam',
+          html: `
+            <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 10px;">
+              <h2 style="color: #2563eb;">Halo, ${user.full_name || 'Pelanggan'}!</h2>
+              <p>Gunakan kode OTP berikut untuk verifikasi akun Anda di Anandam Computer:</p>
+              <div style="text-align: center; margin: 30px 0;">
+                <span style="display:inline-block; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #2563eb; background:#f5f7ff; padding: 12px 24px; border-radius: 10px;">${code}</span>
+              </div>
+              <p style="color: #666; font-size: 14px;">Kode berlaku selama 5 menit dan hanya untuk satu kali verifikasi.</p>
+              <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
+              <p style="color: #999; font-size: 12px;">Jika Anda tidak merasa melakukannya, abaikan email ini.</p>
+            </div>
+          `,
+        });
+        return !error;
+      } catch (err: any) {
+        this.logger.error(
+          `Gagal kirim email OTP ke ${user.email}: ${err?.message}`,
+        );
+        return false;
+      }
+    }
+    return this.whatsappService.sendOtp(user.phone_number, code);
+  }
 
   constructor(
     @InjectRepository(User)
@@ -40,6 +112,9 @@ export class UserService {
 
   // ================= REGISTER =================
   async register(dto: RegisterDto) {
+    // 🔒 Channel default = email (No.1); user bisa pilih whatsapp (No.2).
+    const channel = resolveOtpChannel(dto.channel);
+
     const formattedPhone = this.whatsappService.formatPhoneNumber(
       dto.phone_number,
     );
@@ -67,8 +142,6 @@ export class UserService {
     }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 5 * 60 * 1000); // 5 menit
 
     const newUser = this.userRepo.create({
       full_name: dto.full_name,
@@ -78,23 +151,27 @@ export class UserService {
       birth_date: dto.birth_date ? new Date(dto.birth_date) : null,
       gender: dto.gender,
       is_whatsapp_verified: false,
-      whatsapp_otp: otpCode,
-      whatsapp_otp_expires: otpExpires,
     });
+    const otpCode = this.setNewOtp(newUser, channel);
 
     const savedUser = await this.userRepo.save(newUser);
 
-    // Kirim OTP via WhatsApp (non-blocking agar registrasi tetap cepat)
-    this.whatsappService
-      .sendOtp(savedUser.phone_number, otpCode)
-      .catch((err) =>
-        this.whatsappService['logger'].error('Gagal kirim register OTP', err),
-      );
+    // 🔒 Kirim OTP sesuai channel (email default / whatsapp pilihan kedua).
+    // Non-blocking agar registrasi tetap cepat.
+    this.deliverOtp(savedUser, otpCode, channel).catch((err) =>
+      this.logger.error(`Gagal kirim register OTP: ${err?.message}`),
+    );
 
     return {
       status: 'NEED_VERIFICATION',
-      phone_number: savedUser.phone_number,
-      message: 'Registrasi berhasil. Silakan verifikasi OTP WhatsApp Anda.',
+      channel,
+      email: channel === OtpChannel.EMAIL ? savedUser.email : undefined,
+      phone_number:
+        channel === OtpChannel.WHATSAPP ? savedUser.phone_number : undefined,
+      message:
+        channel === OtpChannel.EMAIL
+          ? 'Registrasi berhasil. Silakan verifikasi kode OTP yang dikirim ke email Anda.'
+          : 'Registrasi berhasil. Silakan verifikasi OTP WhatsApp Anda.',
     };
   }
 
@@ -157,24 +234,16 @@ export class UserService {
       }
     }
 
-    // Fallback: LIKE search dengan 7 digit terakhir (untuk nomor yang sangat tidak konsisten)
-    const last7 = digits.slice(-7);
-    if (last7.length >= 7) {
-      const users = await this.userRepo.find({ relations: ['addresses'] });
-      const match = users.find(u => u.phone_number && u.phone_number.replace(/\D/g, '').endsWith(last7));
-      if (match) {
-        const standardFormat = this.whatsappService.formatPhoneNumber(phone);
-        match.phone_number = standardFormat;
-        await this.userRepo.save(match);
-        return match;
-      }
-    }
-
+    // 🔒 MED-01 FIX: fallback "cocokkan 7 digit terakhir" dihapus.
+    // Dulu: (1) load SEMUA user ke memori tiap lookup gagal → DoS,
+    // (2) dua nomor berbeda bisa berbagi 7 digit terakhir → nomor & OTP
+    // user lain bisa tertimpa/dicuri (account takeover).
+    // Sekarang hanya exact match format ternormalisasi yang diterima.
     return null;
   }
 
   // ================= LOGIN =================
-  async login(email: string, pass: string) {
+  async login(email: string, pass: string, channel: OtpChannel = DEFAULT_OTP_CHANNEL) {
     const user = await this.userRepo.findOne({
       where: { email },
       relations: ['addresses'],
@@ -186,26 +255,27 @@ export class UserService {
     if (!user.is_active)
       throw new UnauthorizedException('Akun Anda dinonaktifkan');
 
-    // Cek verifikasi WhatsApp
+    // Cek verifikasi kontak — OTP dikirim via channel pilihan
+    // (default email / No.2 whatsapp).
     if (!user.is_whatsapp_verified) {
-      const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-      const otpExpires = new Date(Date.now() + 5 * 60 * 1000); // 5 menit
-
-      user.whatsapp_otp = otpCode;
-      user.whatsapp_otp_expires = otpExpires;
+      const otpCode = this.setNewOtp(user, channel);
       await this.userRepo.save(user);
 
-      // Kirim OTP via WhatsApp (non-blocking)
-      this.whatsappService
-        .sendOtp(user.phone_number, otpCode)
-        .catch((err) =>
-          this.whatsappService['logger'].error('Gagal kirim login OTP', err),
-        );
+      // Kirim OTP (non-blocking)
+      this.deliverOtp(user, otpCode, channel).catch((err) =>
+        this.logger.error(`Gagal kirim login OTP: ${err?.message}`),
+      );
 
       return {
         status: 'NEED_VERIFICATION',
-        phone_number: user.phone_number,
-        message: 'Nomor WhatsApp belum terverifikasi. OTP baru telah dikirim.',
+        channel,
+        email: channel === OtpChannel.EMAIL ? user.email : undefined,
+        phone_number:
+          channel === OtpChannel.WHATSAPP ? user.phone_number : undefined,
+        message:
+          channel === OtpChannel.EMAIL
+            ? 'Silakan verifikasi kode OTP yang dikirim ke email Anda.'
+            : 'Nomor WhatsApp belum terverifikasi. OTP baru telah dikirim.',
       };
     }
 
@@ -234,30 +304,73 @@ export class UserService {
   }
 
   // ================= VERIFY OTP =================
-  async verifyOtp(phone_number: string, otp: string) {
-    if (!phone_number || !otp) {
-      throw new BadRequestException('Nomor WhatsApp dan OTP wajib diisi!');
+  /**
+   * Verifikasi OTP dual-channel.
+   * - channel 'email'    → identifier = alamat email user
+   * - channel 'whatsapp' → identifier = nomor WhatsApp (format fleksibel, exact-only)
+   */
+  async verifyOtp(identifier: string, otp: string, channel: OtpChannel = DEFAULT_OTP_CHANNEL) {
+    if (!identifier || !otp) {
+      throw new BadRequestException('Email/nomor dan OTP wajib diisi!');
     }
 
-    const user = await this.findUserByPhone(phone_number);
+    let user: User | null = null;
+    if (channel === OtpChannel.WHATSAPP) {
+      user = await this.findUserByPhone(identifier);
+    } else {
+      user = await this.userRepo.findOne({
+        where: { email: identifier.toLowerCase().trim() },
+        relations: ['addresses'],
+      });
+    }
 
     if (!user) {
       throw new UnauthorizedException(
-        'User dengan nomor WhatsApp tersebut tidak ditemukan!',
+        channel === OtpChannel.WHATSAPP
+          ? 'User dengan nomor WhatsApp tersebut tidak ditemukan!'
+          : 'User dengan email tersebut tidak ditemukan!',
       );
     }
 
-    if (!user.whatsapp_otp || user.whatsapp_otp !== otp) {
+    // 🔒 MED-03: percobaan salah dihitung. Setelah MAX_OTP_ATTEMPTS (5x),
+    // OTP langsung dibatalkan (null) sehingga brute-force 6-digit mustahil.
+    const attempts = Number(user.whatsapp_otp_attempts || 0) + 1;
+    user.whatsapp_otp_attempts = attempts;
+
+    // Kode harus dikirim ke channel yang sama (null = OTP legacy = whatsapp).
+    const channelOk =
+      !user.otp_channel || user.otp_channel === channel;
+
+    if (!channelOk || user.whatsapp_otp !== otp) {
+      if (attempts >= UserService.MAX_OTP_ATTEMPTS) {
+        user.whatsapp_otp = null;
+        user.whatsapp_otp_expires = null;
+        user.whatsapp_otp_attempts = 0;
+        user.otp_channel = null;
+        await this.userRepo.save(user);
+        throw new UnauthorizedException(
+          'Terlalu banyak percobaan. Kode OTP dibatalkan — silakan kirim ulang OTP.',
+        );
+      }
+      await this.userRepo.save(user);
       throw new UnauthorizedException('Kode OTP salah!');
     }
 
     if (!user.whatsapp_otp_expires || user.whatsapp_otp_expires < new Date()) {
+      user.whatsapp_otp = null;
+      user.whatsapp_otp_expires = null;
+      user.whatsapp_otp_attempts = 0;
+      user.otp_channel = null;
+      await this.userRepo.save(user);
       throw new UnauthorizedException('Kode OTP sudah kadaluarsa!');
     }
 
+    // ✅ Verifikasi berhasil — kontak terverifikasi (lewat email ATAU whatsapp).
     user.is_whatsapp_verified = true;
     user.whatsapp_otp = null;
     user.whatsapp_otp_expires = null;
+    user.whatsapp_otp_attempts = 0;
+    user.otp_channel = null;
     await this.userRepo.save(user);
 
     // Kirim Welcome Voucher (fire-and-forget)
@@ -298,34 +411,54 @@ export class UserService {
   }
 
   // ================= RESEND OTP =================
-  async resendOtp(phone_number: string) {
-    if (!phone_number) {
-      throw new BadRequestException('Nomor WhatsApp wajib diisi!');
-    }
-
-    const user = await this.findUserByPhone(phone_number);
-    if (!user) {
-      throw new UnauthorizedException(
-        'User dengan nomor WhatsApp tersebut tidak ditemukan!',
+  /**
+   * Kirim ulang OTP dual-channel.
+   * - channel 'email'    → identifier = email user
+   * - channel 'whatsapp' → identifier = nomor WhatsApp
+   */
+  async resendOtp(identifier: string, channel: OtpChannel = DEFAULT_OTP_CHANNEL) {
+    if (!identifier) {
+      throw new BadRequestException(
+        channel === OtpChannel.WHATSAPP
+          ? 'Nomor WhatsApp wajib diisi!'
+          : 'Email wajib diisi!',
       );
     }
 
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 5 * 60 * 1000); // 5 menit
+    let user: User | null = null;
+    if (channel === OtpChannel.WHATSAPP) {
+      user = await this.findUserByPhone(identifier);
+    } else {
+      user = await this.userRepo.findOne({
+        where: { email: identifier.toLowerCase().trim() },
+      });
+    }
 
-    user.whatsapp_otp = otpCode;
-    user.whatsapp_otp_expires = otpExpires;
+    if (!user) {
+      throw new UnauthorizedException(
+        channel === OtpChannel.WHATSAPP
+          ? 'User dengan nomor WhatsApp tersebut tidak ditemukan!'
+          : 'User dengan email tersebut tidak ditemukan!',
+      );
+    }
+
+    const otpCode = this.setNewOtp(user, channel);
     await this.userRepo.save(user);
 
-    const sent = await this.whatsappService.sendOtp(user.phone_number, otpCode);
+    const sent = await this.deliverOtp(user, otpCode, channel);
     if (!sent) {
       throw new BadRequestException(
-        'Gagal mengirim WhatsApp OTP. Silakan coba lagi.',
+        channel === OtpChannel.WHATSAPP
+          ? 'Gagal mengirim WhatsApp OTP. Silakan coba lagi.'
+          : 'Gagal mengirim email OTP. Silakan coba lagi.',
       );
     }
 
     return {
-      message: 'Kode OTP baru berhasil dikirim ke WhatsApp Anda.',
+      message:
+        channel === OtpChannel.EMAIL
+          ? 'Kode OTP baru berhasil dikirim ke email Anda.'
+          : 'Kode OTP baru berhasil dikirim ke WhatsApp Anda.',
     };
   }
 
@@ -371,11 +504,8 @@ export class UserService {
 
       // If user has a phone_number but hasn't verified via OTP yet, ask them to verify
       if (!user.is_whatsapp_verified) {
-        // Generate & send OTP
-        const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-        const otpExpires = new Date(Date.now() + 5 * 60 * 1000);
-        user.whatsapp_otp = otpCode;
-        user.whatsapp_otp_expires = otpExpires;
+        // Generate & send OTP via WhatsApp (googleLogin selalu verifikasi nomor WA)
+        const otpCode = this.setNewOtp(user, OtpChannel.WHATSAPP);
         await this.userRepo.save(user);
         this.whatsappService
           .sendOtp(user.phone_number, otpCode)
@@ -477,6 +607,8 @@ export class UserService {
           is_whatsapp_verified: false,
           whatsapp_otp: otpCode,
           whatsapp_otp_expires: otpExpires,
+          whatsapp_otp_attempts: 0,
+          otp_channel: OtpChannel.WHATSAPP,
         });
 
         await this.userRepo.save(user);
@@ -540,6 +672,8 @@ export class UserService {
       user.is_whatsapp_verified = false;
       user.whatsapp_otp = otpCode;
       user.whatsapp_otp_expires = otpExpires;
+      user.whatsapp_otp_attempts = 0;
+      user.otp_channel = OtpChannel.WHATSAPP;
       await this.userRepo.save(user);
 
       // Kirim OTP via WhatsApp (non-blocking)
@@ -650,14 +784,11 @@ export class UserService {
       throw new ConflictException('Nomor WhatsApp sudah digunakan oleh akun lain!');
     }
 
-    // Update nomor HP + reset OTP
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 5 * 60 * 1000);
+    // Update nomor HP + reset OTP — WA selalu verifikasi nomor baru.
+    const otpCode = this.setNewOtp(user, OtpChannel.WHATSAPP);
 
     user.phone_number = formattedNewPhone;
     user.is_whatsapp_verified = false;
-    user.whatsapp_otp = otpCode;
-    user.whatsapp_otp_expires = otpExpires;
     await this.userRepo.save(user);
 
     // Kirim OTP ke nomor baru
@@ -763,11 +894,8 @@ export class UserService {
       );
     }
 
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 5 * 60 * 1000); // 5 menit
-
-    user.whatsapp_otp = otpCode;
-    user.whatsapp_otp_expires = otpExpires;
+    // Forgot-password OTP tetap via WhatsApp (verifikasi kepemilikan nomor).
+    const otpCode = this.setNewOtp(user, OtpChannel.WHATSAPP);
     await this.userRepo.save(user);
 
     const sent = await this.whatsappService.sendOtp(user.phone_number, otpCode);
@@ -797,17 +925,42 @@ export class UserService {
       throw new UnauthorizedException('User tidak ditemukan!');
     }
 
-    if (!user.whatsapp_otp || user.whatsapp_otp !== otp) {
+    // 🔒 MED-03: sama seperti verifyOtp — percobaan salah dibatasi.
+    // Endpoint ini khusus OTP WhatsApp (reset password via nomor).
+    const channelOk =
+      !user.otp_channel || user.otp_channel === OtpChannel.WHATSAPP;
+    const attempts = Number(user.whatsapp_otp_attempts || 0) + 1;
+    user.whatsapp_otp_attempts = attempts;
+
+    if (!channelOk || user.whatsapp_otp !== otp) {
+      if (attempts >= UserService.MAX_OTP_ATTEMPTS) {
+        user.whatsapp_otp = null;
+        user.whatsapp_otp_expires = null;
+        user.whatsapp_otp_attempts = 0;
+        user.otp_channel = null;
+        await this.userRepo.save(user);
+        throw new UnauthorizedException(
+          'Terlalu banyak percobaan. Kode OTP dibatalkan — silakan kirim ulang OTP.',
+        );
+      }
+      await this.userRepo.save(user);
       throw new UnauthorizedException('Kode OTP salah!');
     }
 
     if (!user.whatsapp_otp_expires || user.whatsapp_otp_expires < new Date()) {
+      user.whatsapp_otp = null;
+      user.whatsapp_otp_expires = null;
+      user.whatsapp_otp_attempts = 0;
+      user.otp_channel = null;
+      await this.userRepo.save(user);
       throw new UnauthorizedException('Kode OTP sudah kadaluarsa!');
     }
 
     // Reset OTP fields
     user.whatsapp_otp = null;
     user.whatsapp_otp_expires = null;
+    user.whatsapp_otp_attempts = 0;
+    user.otp_channel = null;
 
     // Hash & update password baru
     const hashedPassword = await bcrypt.hash(new_password, 10);

@@ -37,15 +37,6 @@ export class ProductImportController {
       .pipe(map((data) => ({ data }) as MessageEvent));
   }
 
-  @Sse('progress/:token')
-  sendProgressWithToken(
-    @Query('token') token: string,
-  ): Observable<MessageEvent> {
-    return this.progressService
-      .getEventStream()
-      .pipe(map((data) => ({ data }) as MessageEvent));
-  }
-
   @Get('template')
   @UseGuards(JwtAuthGuard)
   async downloadTemplate(@Res() res: Response) {

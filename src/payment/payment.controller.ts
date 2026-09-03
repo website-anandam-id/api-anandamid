@@ -2,7 +2,7 @@ import {
   Controller,
   Post,
   Body,
-  Param,
+  Req,
   HttpException,
   HttpStatus,
   UseGuards,
@@ -20,29 +20,26 @@ export class PaymentController {
   @UseGuards(JwtUserGuard)
   @ApiBearerAuth('JWT-auth')
   @Post('create-transaction')
-  @ApiOperation({ summary: 'Create Midtrans transaction', description: 'Generate a Snap payment token and redirect URL for the given order.' })
+  @ApiOperation({
+    summary: 'Create Midtrans transaction',
+    description:
+      'Generate a Snap payment token for the given order. The amount is ALWAYS read from the order total in the database — client-supplied grossAmount is ignored (anti price-tampering).',
+  })
   @ApiBody({ type: CreateTransactionDto })
   @ApiResponse({ status: 200, description: 'Transaction token created successfully' })
-  @ApiResponse({ status: 400, description: 'orderId and grossAmount are required' })
+  @ApiResponse({ status: 400, description: 'orderId is required / order cannot be paid' })
   @ApiResponse({ status: 500, description: 'Midtrans API error' })
-  async createTransaction(
-    @Body()
-    body: {
-      orderId: string;
-      grossAmount: number;
-      customerDetails?: any;
-    },
-  ) {
-    if (!body.orderId || !body.grossAmount) {
+  async createTransaction(@Req() req: any, @Body() body: any) {
+    if (!body?.orderId) {
       throw new HttpException(
-        'orderId dan grossAmount wajib diisi',
+        'orderId wajib diisi',
         HttpStatus.BAD_REQUEST,
       );
     }
     try {
-      const result = await this.paymentService.createTransaction(
+      const result = await this.paymentService.createTransactionForOrder(
         body.orderId,
-        body.grossAmount,
+        req.user.id,
         body.customerDetails,
       );
       return {
@@ -50,7 +47,10 @@ export class PaymentController {
         message: 'Transaction token created successfully',
         data: result,
       };
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       throw new HttpException(error.message, HttpStatus.INTERNAL_SERVER_ERROR);
     }
   }
@@ -64,7 +64,7 @@ export class PaymentController {
       await this.paymentService.handleNotification(body);
       // Midtrans requires a 200 OK response to acknowledge receipt
       return { statusCode: HttpStatus.OK, message: 'OK' };
-    } catch (error) {
+    } catch (error: any) {
       throw new HttpException(error.message, HttpStatus.INTERNAL_SERVER_ERROR);
     }
   }

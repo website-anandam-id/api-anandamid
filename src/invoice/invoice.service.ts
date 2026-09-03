@@ -24,10 +24,18 @@ export class InvoiceService {
     private readonly orderRepo: Repository<Order>,
     private readonly dataSource: DataSource,
   ) {
-    this.invoiceDir = path.join(process.cwd(), 'uploads', 'invoices');
+    // 🔒 MED-04 (bonus): PDF invoice berisi data PII pelanggan — disimpan di
+    // ./private (BUKAN ./uploads) supaya tidak bisa diakses publik via static
+    // assets. Pengunduhan hanya lewat endpoint ber-auth.
+    this.invoiceDir = path.join(process.cwd(), 'private', 'invoices');
     if (!fs.existsSync(this.invoiceDir)) {
       fs.mkdirSync(this.invoiceDir, { recursive: true });
     }
+  }
+
+  /** URL API ber-auth untuk mengunduh invoice (pengganti path file publik). */
+  private static invoiceDownloadUrl(invoice: Invoice): string {
+    return `/api/v1/orders/${invoice.order_id}/invoice/download`;
   }
 
   private async generateInvoiceNumber(): Promise<string> {
@@ -359,8 +367,7 @@ export class InvoiceService {
         doc.end();
 
         stream.on('finish', () => {
-          const relativePath = `/uploads/invoices/${filename}`;
-          resolve(relativePath);
+          resolve(InvoiceService.invoiceDownloadUrl(invoice));
         });
         stream.on('error', reject);
       } catch (err) {
@@ -369,10 +376,16 @@ export class InvoiceService {
     });
   }
 
-  async getInvoiceByOrderId(orderId: string): Promise<Invoice> {
-    const invoice = await this.invoiceRepo.findOne({
-      where: { order_id: orderId },
-    });
+  async getInvoiceByOrderId(orderId: string, userId?: string): Promise<Invoice> {
+    // 🔒 Jika userId diberikan, scope ke pemilik order (anti-IDOR):
+    // invoice milik order user lain tidak akan ketemu → NotFound.
+    const where: any = { order_id: orderId };
+    const relations: string[] = [];
+    if (userId) {
+      where.order = { user_id: userId };
+      relations.push('order');
+    }
+    const invoice = await this.invoiceRepo.findOne({ where, relations });
     if (!invoice)
       throw new NotFoundException('Invoice belum tersedia untuk pesanan ini');
     return invoice;
@@ -416,13 +429,12 @@ export class InvoiceService {
 
   async getPdfPath(invoice: Invoice): Promise<string> {
     const filename = `${invoice.invoice_number.replace(/\//g, '-')}.pdf`;
-    const relativePath = `/uploads/invoices/${filename}`;
-    const filePath = path.join(process.cwd(), 'uploads', 'invoices', filename);
+    const filePath = path.join(this.invoiceDir, filename);
 
     if (!fs.existsSync(filePath)) {
       try {
         await this.generatePdf(invoice, null as any);
-        invoice.pdf_url = relativePath;
+        invoice.pdf_url = InvoiceService.invoiceDownloadUrl(invoice);
         await this.invoiceRepo.save(invoice);
       } catch (err: any) {
         throw new NotFoundException(

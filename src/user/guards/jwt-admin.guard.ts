@@ -1,4 +1,4 @@
-import { Injectable, ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { Injectable, ExecutionContext, UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 
 /**
@@ -12,14 +12,14 @@ export class JwtAdminGuard extends AuthGuard('jwt') {
   }
 
   handleRequest(err: any, user: any) {
+    // 1. Authentication Check (Valid JWT & User exists)
     if (err || !user) {
       throw err || new UnauthorizedException('Token tidak valid atau sudah expired');
     }
 
-    // Backward-compatible: token lama mungkin belum punya field `role`.
-    // Hanya tolak jika role eksplisit 'USER'.
-    if (user.role === 'USER') {
-      throw new UnauthorizedException(
+    // 2. Authorization Check (Fail-closed: Must explicitly be ADMIN)
+    if (user.role !== 'ADMIN') {
+      throw new ForbiddenException(
         'Akses ditolak! Hanya admin yang diizinkan mengakses endpoint ini.',
       );
     }

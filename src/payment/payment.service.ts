@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as midtransClient from 'midtrans-client';
@@ -8,6 +8,7 @@ import { OrderHistory } from '../order/entities/order-history.entity';
 import { InventoryHistory } from '../order/entities/inventory-history.entity';
 import { ProductVariant } from '../product/entities/product-variant.entity';
 import { NotificationService } from '../notification/notification.service';
+import { SalesStatusService } from '../sales-status/sales-status.service';
 
 @Injectable()
 export class PaymentService {
@@ -25,6 +26,7 @@ export class PaymentService {
     @InjectRepository(ProductVariant)
     private readonly variantRepo: Repository<ProductVariant>,
     private readonly notificationService: NotificationService,
+    private readonly salesStatusService: SalesStatusService,
   ) {
     this.logger.log(
       `Initializing Midtrans with serverKey: ${process.env.MIDTRANS_SERVER_KEY ? 'SET' : 'NOT SET'}, isProduction: ${process.env.MIDTRANS_IS_PRODUCTION}`,
@@ -152,6 +154,8 @@ export class PaymentService {
     customerDetails?: any,
     startTime?: Date,
   ) {
+    // 🚦 Sales Close → pembayaran/payment gateway ditutup.
+    await this.salesStatusService.assertOpen();
     // Redirect ke halaman pesanan saya setelah Snap (baik bayar/tidak bayar/klik kembali)
     const purchaseUrl = `${process.env.VITE_SITE_URL || 'https://anandam.id'}/user/purchase?order_id=${orderId}`;
     const enabledPayments = this.resolveEnabledPayments(grossAmount);
@@ -189,6 +193,37 @@ export class PaymentService {
       );
       throw new Error(`Midtrans Error: ${error.message}`);
     }
+  }
+
+  /**
+   * 🔒 Anti price-tampering wrapper: buat transaksi Midtrans dengan nominal
+   * SELALU dari database (order.total_price). Client hanya boleh mengirim
+   * orderId — grossAmount dari client DIIGNORASI.
+   */
+  async createTransactionForOrder(
+    orderId: string,
+    userId: string,
+    customerDetails?: any,
+  ) {
+    const order = await this.orderRepo.findOne({
+      where: { id: orderId, user_id: userId } as any,
+    });
+    if (!order) {
+      throw new NotFoundException('Pesanan tidak ditemukan');
+    }
+    if (order.status !== 'PENDING') {
+      throw new BadRequestException(
+        `Pesanan tidak dapat dibayar karena berstatus ${order.status}`,
+      );
+    }
+
+    const grossAmount = Math.round(Number(order.total_price));
+    return this.createTransaction(
+      order.invoice_number,
+      grossAmount,
+      customerDetails,
+      order.created_at,
+    );
   }
 
   /**
@@ -585,6 +620,35 @@ export class PaymentService {
         newStatus = 'BATAL';
       } else if (transactionStatus === 'pending') {
         newStatus = 'PENDING';
+      }
+
+      // ── 🔒 VALIDASI NOMINAL ────────────────────────────────────────
+      // Jangan pernah menandai LUNAS jika gross_amount dari Midtrans
+      // tidak sama dengan total harga pesanan di database (anti price-tampering).
+      const notifAmount = Math.round(Number(grossAmount));
+      const dbAmount = Math.round(Number(order.total_price));
+
+      if (newStatus === 'LUNAS' && notifAmount !== dbAmount) {
+        this.logger.warn(
+          `[AMOUNT MISMATCH] Order ${orderId} settled for ${grossAmount} but order.total_price is ${order.total_price}. Initiating refund — order NOT marked LUNAS.`,
+        );
+        try {
+          this.refundTransaction(
+            orderId,
+            notifAmount,
+            `Nominal pembayaran (${grossAmount}) tidak sesuai total pesanan (${order.total_price})`,
+          ).catch((e) =>
+            this.logger.error(`Auto-refund failed for ${orderId}: ${e.message}`),
+          );
+        } catch (refundErr: any) {
+          this.logger.error(
+            `Auto-refund error for ${orderId}: ${refundErr.message}`,
+          );
+        }
+        return {
+          status: 'success',
+          message: 'Refund initiated for amount mismatch',
+        };
       }
 
       if (notificationBody.payment_type) {

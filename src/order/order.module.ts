@@ -21,6 +21,8 @@ import { ShipmentModule } from '../shipment/shipment.module';
 import { NotificationModule } from '../notification/notification.module';
 import { InvoiceModule } from '../invoice/invoice.module';
 import { ChatModule } from '../chat/chat.module';
+import { ShippingModule } from '../shipping/shipping.module';
+import { SalesStatusModule } from '../sales-status/sales-status.module';
 
 @Module({
   imports: [
@@ -41,6 +43,8 @@ import { ChatModule } from '../chat/chat.module';
     NotificationModule,
     InvoiceModule,
     ChatModule,
+    ShippingModule,
+    SalesStatusModule,
   ],
   controllers: [OrderController],
   providers: [

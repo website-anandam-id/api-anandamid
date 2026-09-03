@@ -15,6 +15,8 @@ import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResendOtpDto } from './dto/resend-otp.dto';
 import { GoogleRegisterPhoneDto } from './dto/google-register-phone.dto';
 import { UpdatePhoneDto } from './dto/update-phone.dto';
+import { OtpChannel } from './otp-channel';
+import { resolveOtpChannel } from './user.service';
 
 @Controller('user/auth')
 export class UserController {
@@ -35,7 +37,9 @@ export class UserController {
 
     @Post('login')
     async login(@Body() body: LoginDto) {
-        return this.userService.login(body.email, body.password);
+        // Default channel OTP = email (No.1); pilihan kedua = whatsapp.
+        const channel = resolveOtpChannel(body.channel, true);
+        return this.userService.login(body.email, body.password, channel);
     }
 
     @UseGuards(JwtUserGuard)
@@ -56,12 +60,32 @@ export class UserController {
 
     @Post('verify-otp')
     async verifyOtp(@Body() body: VerifyOtpDto) {
-        return this.userService.verifyOtp(body.phone_number, body.otp);
+        const channel = resolveOtpChannel(body.channel, !!body.email);
+        const identifier =
+            channel === OtpChannel.WHATSAPP ? body.phone_number : body.email;
+        if (!identifier) {
+            throw new BadRequestException(
+                channel === OtpChannel.WHATSAPP
+                    ? 'phone_number wajib diisi untuk verifikasi via WhatsApp'
+                    : 'email wajib diisi untuk verifikasi via Email OTP',
+            );
+        }
+        return this.userService.verifyOtp(identifier, body.otp, channel);
     }
 
     @Post('resend-otp')
     async resendOtp(@Body() body: ResendOtpDto) {
-        return this.userService.resendOtp(body.phone_number);
+        const channel = resolveOtpChannel(body.channel, !!body.email);
+        const identifier =
+            channel === OtpChannel.WHATSAPP ? body.phone_number : body.email;
+        if (!identifier) {
+            throw new BadRequestException(
+                channel === OtpChannel.WHATSAPP
+                    ? 'phone_number wajib diisi untuk kirim ulang via WhatsApp'
+                    : 'email wajib diisi untuk kirim ulang via Email OTP',
+            );
+        }
+        return this.userService.resendOtp(identifier, channel);
     }
 
     @Post('google-register-phone')

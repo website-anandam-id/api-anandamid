@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEmail, IsNotEmpty, IsString, MinLength, MaxLength, Matches, IsOptional, IsEnum, IsDateString } from 'class-validator';
 import { UserGender } from '../entities/user.entity';
+import { OtpChannel } from '../otp-channel';
 
 export class RegisterDto {
   @ApiProperty({ description: 'Nama lengkap', example: 'Aflah Firdaus' })
@@ -26,6 +27,16 @@ export class RegisterDto {
     message: 'Format nomor WhatsApp tidak valid. Gunakan format seperti 08123456789 atau 628123456789',
   })
   phone_number: string;
+
+  @ApiPropertyOptional({
+    description: 'Channel pengiriman OTP. Default: email (No.1). Pilihan kedua: whatsapp.',
+    enum: OtpChannel,
+    example: OtpChannel.EMAIL,
+    default: OtpChannel.EMAIL,
+  })
+  @IsOptional()
+  @IsEnum(OtpChannel, { message: 'channel harus "email" atau "whatsapp"' })
+  channel?: OtpChannel;
 
   @ApiPropertyOptional({ description: 'Tanggal Lahir (YYYY-MM-DD)', example: '2000-01-01' })
   @IsOptional()

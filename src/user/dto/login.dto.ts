@@ -1,5 +1,6 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsEmail, IsNotEmpty, IsString } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsEmail, IsNotEmpty, IsOptional, IsEnum, IsString } from 'class-validator';
+import { OtpChannel } from '../otp-channel';
 
 export class LoginDto {
   @ApiProperty({ description: 'Alamat Email', example: 'aflah@example.com' })
@@ -11,4 +12,15 @@ export class LoginDto {
   @IsNotEmpty({ message: 'Password wajib diisi' })
   @IsString()
   password: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Channel OTP bila akun belum terverifikasi. Default: email (No.1). Pilihan kedua: whatsapp.',
+    enum: OtpChannel,
+    example: OtpChannel.EMAIL,
+    default: OtpChannel.EMAIL,
+  })
+  @IsOptional()
+  @IsEnum(OtpChannel, { message: 'channel harus "email" atau "whatsapp"' })
+  channel?: OtpChannel;
 }

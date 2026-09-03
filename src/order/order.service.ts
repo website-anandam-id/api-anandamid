@@ -36,6 +36,8 @@ import { FulfillmentStatus } from './enums/fulfillment-status.enum';
 import { NotificationService } from '../notification/notification.service';
 import { InvoiceService } from '../invoice/invoice.service';
 import { ChatGateway } from '../chat/chat.gateway';
+import { ShippingService } from '../shipping/shipping.service';
+import { SalesStatusService } from '../sales-status/sales-status.service';
 
 function normalizeCourierCode(courier: string): string {
   const c = courier.toLowerCase().trim();
@@ -126,6 +128,8 @@ export class OrderService {
     private readonly notificationService: NotificationService,
     private readonly invoiceService: InvoiceService,
     private readonly chatGateway: ChatGateway,
+    private readonly shippingService: ShippingService,
+    private readonly salesStatusService: SalesStatusService,
   ) {}
 
   /**
@@ -429,6 +433,7 @@ export class OrderService {
   }
 
   async retryPayment(orderId: string, userId: string) {
+    await this.salesStatusService.assertOpen();
     const order = await this.orderRepo.findOne({
       where: { id: orderId, user_id: userId } as any,
       relations: ['user'],
@@ -565,6 +570,24 @@ export class OrderService {
     else if (ts === 'settlement') ns = 'LUNAS';
     else if (['cancel', 'deny', 'expire'].includes(ts)) ns = 'BATAL';
     else if (ts === 'pending') ns = 'PENDING';
+
+    // 🔒 Anti price-tampering: jangan tandai LUNAS jika nominal dari Midtrans
+    // tidak sesuai total pesanan di database.
+    if (ns === 'LUNAS') {
+      const midAmount = Math.round(Number(data.gross_amount));
+      const dbAmount = Math.round(Number(order.total_price));
+      if (midAmount !== dbAmount) {
+        this.logger.warn(
+          `[AMOUNT MISMATCH] Order ${order.id} (${order.invoice_number}) reported ${data.gross_amount} but total_price is ${order.total_price}. Not marking as LUNAS.`,
+        );
+        return {
+          message:
+            'Nominal pembayaran tidak sesuai total pesanan. Hubungi admin.',
+          status: order.status,
+        };
+      }
+    }
+
     if (order.status !== ns) {
       order.status = ns;
       if (ns === 'LUNAS') {
@@ -2458,7 +2481,87 @@ export class OrderService {
     return affected;
   }
 
+  /**
+   * 🔒 MED-02: verifikasi ongkir via Biteship dengan data server-side.
+   * Mengembalikan harga resmi (rounded) untuk kurir+layanan yang dipilih,
+   * atau throw BadRequestException bila tidak ditemukan (fail-closed).
+   */
+  private async verifyShippingCost(
+    address: any,
+    items: any[],
+    courierName: string,
+    courierService: string,
+  ): Promise<number> {
+    const hasCoords = !!(
+      address?.latitude &&
+      address?.longitude &&
+      Number(address.latitude) !== 0 &&
+      Number(address.longitude) !== 0
+    );
+    const couriers = hasCoords
+      ? 'jne,jnt,sicepat,tiki,pos,gojek,grab'
+      : 'jne,jnt,sicepat,tiki,pos';
+
+    const quoteItems = items.map((i) => ({
+      name: String(i.product_name || 'Product').substring(0, 100),
+      description: i.variasi
+        ? String(i.variasi).substring(0, 100)
+        : undefined,
+      value: Math.round(Number(i.price || 0) * Number(i.quantity || 1)),
+      length: Number(i.length) > 0 ? Number(i.length) : 20,
+      width: Number(i.width) > 0 ? Number(i.width) : 20,
+      height: Number(i.height) > 0 ? Number(i.height) : 20,
+      weight: Number(i.weight) || 1000,
+      quantity: Number(i.quantity) || 1,
+    }));
+
+    let pricing: any[] = [];
+    try {
+      const result = (await this.shippingService.checkRates({
+        destinationAddressId: address.id,
+        destinationPostalCode: address.postal_code || undefined,
+        couriers,
+        items: quoteItems,
+      } as any)) as any;
+      pricing = Array.isArray(result?.pricing) ? result.pricing : [];
+    } catch (e: any) {
+      this.logger.warn(
+        `[verifyShippingCost] Biteship rate check failed: ${e?.message}`,
+      );
+      throw new BadRequestException(
+        'Gagal memverifikasi tarif ongkir. Silakan coba lagi / pilih ulang kurir.',
+      );
+    }
+
+    if (pricing.length === 0) {
+      throw new BadRequestException(
+        'Tidak ada tarif ongkir dari Biteship untuk alamat ini. Silakan pilih ulang kurir.',
+      );
+    }
+
+    const norm = (s?: string): string =>
+      (s || '').toString().toLowerCase().trim();
+    const wantName = norm(courierName);
+    const wantSvc = norm(courierService);
+
+    for (const p of pricing) {
+      const pName = norm(p.courier_name || p.courier);
+      const pSvc = norm(p.courier_service_name || p.service);
+      if (pName === wantName && pSvc === wantSvc) {
+        const price = Math.round(Number(p.price));
+        if (Number.isFinite(price) && price >= 0) {
+          return price;
+        }
+      }
+    }
+
+    throw new BadRequestException(
+      'Tarif ongkir yang dipilih tidak valid atau sudah berubah. Silakan pilih ulang kurir.',
+    );
+  }
+
   async createCheckout(userId: string, dto: any) {
+    await this.salesStatusService.assertOpen();
     // Handle both flat format and nested direct_item format from frontend
     const cart_ids = dto.cart_ids;
     const direct_item = dto.direct_item || null;
@@ -2479,7 +2582,7 @@ export class OrderService {
           : shipping_type === 'instant'
             ? 'INSTANT'
             : 'REGULAR');
-    const shipping_cost = dto.shipping_cost;
+    const shipping_cost = dto.shipping_cost; // eslint-disable-line @typescript-eslint/no-unused-vars — TIDAK dipercaya; selalu diverifikasi server-side
     const courier_name = dto.courier_name;
     const courier_service = dto.courier_service;
     const payment_method = dto.payment_method;
@@ -2545,9 +2648,15 @@ export class OrderService {
           variasi: mv.variant_name,
           quantity: cart.quantity,
           price: fp,
+          // dipakai untuk verifikasi ongkir server-side
+          weight: Number(cart.product?.weight) || 1000,
+          length: Number(cart.product?.length) || 20,
+          width: Number(cart.product?.width) || 20,
+          height: Number(cart.product?.height) || 20,
         });
       }
-      await this.cartRepo.delete(cart_ids);
+      // NOTE: cart items DIHAPUS setelah order sukses dibuat di bawah,
+      // bukan di sini — supaya verifikasi ongkir gagal tidak menghilangkan keranjang.
     } else if (product_id && variasi && quantity) {
       const product = await this.productRepo.findOne({
         where: { id: product_id },
@@ -2570,9 +2679,41 @@ export class OrderService {
         variasi: mv.variant_name,
         quantity,
         price: fp,
+        // dipakai untuk verifikasi ongkir server-side
+        weight: Number(product?.weight) || 1000,
+        length: Number(product?.length) || 20,
+        width: Number(product?.width) || 20,
+        height: Number(product?.height) || 20,
       });
     } else {
       throw new BadRequestException('cart_ids atau product_id wajib diisi.');
+    }
+
+    // ── 🔒 MED-02: ONGKIR DIVERIFIKASI SERVER-SIDE (anti price-tampering) ──
+    // shipping_cost dari client TIDAK dipercaya. Untuk pengiriman kurir
+    // (regular/instant), server menghitung ulang tarif via Biteship dari
+    // alamat tujuan + berat produk, lalu memakai harga resmi tersebut.
+    // Jika kurir/layanan tidak ditemukan di hasil quote → checkout ditolak.
+    let shippingCost = 0;
+
+    if (shipping_type === 'store_pickup' || shipping_type === 'store_delivery') {
+      // Gratis by design — client tidak bisa menaikkan ongkir untuk metode ini.
+      shippingCost = 0;
+    } else {
+      if (!address) {
+        throw new BadRequestException('Alamat pengiriman wajib diisi.');
+      }
+      if (!courier_name || !courier_service) {
+        throw new BadRequestException(
+          'courier_name dan courier_service wajib diisi untuk pengiriman kurir.',
+        );
+      }
+      shippingCost = await this.verifyShippingCost(
+        address,
+        items,
+        courier_name,
+        courier_service,
+      );
     }
 
     let discount = 0;
@@ -2583,14 +2724,13 @@ export class OrderService {
         const dResult = calculateDiscount(
           vr.voucher.discount_type,
           Number(vr.voucher.discount_value),
-          Math.max(subtotal + Number(shipping_cost || 0) - discount, 0),
+          Math.max(subtotal + Number(shippingCost || 0) - discount, 0),
           vr.voucher.max_discount ? Number(vr.voucher.max_discount) : null,
         );
         discount += dResult.discountAmount;
       }
     }
 
-    const shippingCost = shipping_cost || 0;
     const totalPrice = subtotal + Number(shippingCost) - discount;
 
     // Set store-specific flags based on shipping type
@@ -2668,6 +2808,11 @@ export class OrderService {
     savedOrder.payment_token = tx.token;
     savedOrder.payment_redirect_url = tx.redirect_url;
     const result = await this.orderRepo.save(savedOrder);
+
+    // ✅ Order + payment token sukses tersimpan — baru hapus cart.
+    if (cart_ids && cart_ids.length > 0) {
+      await this.cartRepo.delete(cart_ids);
+    }
 
     // ⭐ KONFIRMASI VOUCHER SETELAH CHECKOUT BERHASIL + PAYMENT TOKEN DIBUAT
     // Voucher langsung terpakai (CONFIRMED) karena user sudah commit checkout.

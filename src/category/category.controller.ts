@@ -8,6 +8,7 @@ import {
   Delete,
   UseInterceptors,
   UploadedFile,
+  UseGuards,
 } from '@nestjs/common';
 
 import { CategoryService } from './category.service';
@@ -17,6 +18,10 @@ import { UpdateCategoryDto } from './dto/update.category.dto';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
+import { JwtAdminGuard } from '../user/guards/jwt-admin.guard'; // Adjust relative path if needed
+
+const ALLOWED_MIMETYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
 
 const multerConfig = {
   storage: diskStorage({
@@ -27,16 +32,18 @@ const multerConfig = {
       cb(null, `cat-${uniqueSuffix}${extname(file.originalname)}`);
     },
   }),
-  fileFilter: (req, file, cb) => {
+  fileFilter: (req: any, file: Express.Multer.File, cb: any) => {
+    const ext = extname(file.originalname).toLowerCase();
+    // 🔒 SVG dihapus dari daftar izin (stored XSS), dan mimetype HARUS cocok
+    // dengan ekstensi — bukan salah satu dari keduanya.
     if (
-      file.mimetype === 'image/svg+xml' ||
-      file.mimetype === 'image/png' ||
-      file.mimetype === 'image/jpeg'
+      !ALLOWED_MIMETYPES.includes(file.mimetype) ||
+      !ALLOWED_EXTENSIONS.includes(ext)
     ) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only SVG, PNG, JPG allowed'), false);
+      cb(new Error('Only PNG, JPG, WEBP allowed'), false);
+      return;
     }
+    cb(null, true);
   },
   limits: {
     fileSize: 2 * 1024 * 1024,
@@ -47,8 +54,9 @@ const multerConfig = {
 export class CategoryController {
   constructor(private readonly categoryService: CategoryService) {}
 
-  // ✅ CREATE CATEGORY
+  // 🔒 PROTECTED: Admin Only
   @Post()
+  @UseGuards(JwtAdminGuard)
   @UseInterceptors(FileInterceptor('image', multerConfig))
   create(
     @Body() dto: CreateCategoryDto,
@@ -61,8 +69,9 @@ export class CategoryController {
     return this.categoryService.createCategory(dto, imagePath);
   }
 
-  // ✅ UPDATE CATEGORY
+  // 🔒 PROTECTED: Admin Only
   @Patch(':id')
+  @UseGuards(JwtAdminGuard)
   @UseInterceptors(FileInterceptor('image', multerConfig))
   update(
     @Param('id') id: string,
@@ -76,20 +85,21 @@ export class CategoryController {
     return this.categoryService.updateCategory(id, dto, imagePath);
   }
 
-  // ✅ GET ALL
+  // 🌐 PUBLIC: Storefront & Customer Catalog
   @Get()
   findAll() {
     return this.categoryService.findAllCategory();
   }
 
-  // ✅ GET ONE
+  // 🌐 PUBLIC: Storefront & Customer Catalog
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.categoryService.findOneCategory(id);
   }
 
-  // ✅ DELETE
+  // 🔒 PROTECTED: Admin Only
   @Delete(':id')
+  @UseGuards(JwtAdminGuard)
   delete(@Param('id') id: string) {
     return this.categoryService.deleteCategory(id);
   }
