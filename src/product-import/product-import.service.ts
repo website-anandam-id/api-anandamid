@@ -261,7 +261,9 @@ export class ProductImportService {
     XLSX.utils.book_append_sheet(workbook, socketSheet, 'Socket Type');
     XLSX.utils.book_append_sheet(workbook, ramSheet, 'RAM Type');
 
-    return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    // compression: true → xlsx adalah arsip ZIP; tanpa ini XML ~800rb sel
+    // ditulis tanpa deflate sehingga file membengkak (39MB → ~8MB).
+    return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true });
   }
 
   // ==========================
@@ -763,7 +765,9 @@ export class ProductImportService {
     XLSX.utils.book_append_sheet(workbook, socketSheet, 'Socket Types');
     XLSX.utils.book_append_sheet(workbook, ramSheet, 'RAM Types');
 
-    return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    // compression: true → xlsx adalah arsip ZIP; tanpa ini file template
+    // update massal membengkak karena XML jutaan sel tanpa deflate.
+    return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true });
   }
 
   // ==========================
