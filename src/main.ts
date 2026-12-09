@@ -21,10 +21,54 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   // 🔒 Helmet — HTTP security headers
+  //
+  // `xFrameOptions: false` — we rely on CSP `frame-ancestors` instead, which is
+  // the modern replacement for X-Frame-Options. Helmet's default SAMEORIGIN
+  // blocked the public pricelist <iframe> (anandam.id framing a PDF served from
+  // the API origin), while "open in new tab" and blob downloads kept working —
+  // exactly the asymmetry that made this a confusing bug.
   app.use(
     helmet({
       crossOriginResourcePolicy: { policy: 'cross-origin' },
-      contentSecurityPolicy: isProduction ? undefined : false, // Prevent CSP blocking in local dev
+      xFrameOptions: false,
+      contentSecurityPolicy: isProduction
+        ? {
+            directives: {
+              // ⚠️ frame-ancestors only affects framing, not APIs.
+              // Only Anandam-owned frontends may embed our responses (PDFs, images).
+              frameAncestors: [
+                "'self'",
+                'https://anandam.id',
+                'https://*.anandam.id',
+                'https://*.anandamcomputer.com',
+              ],
+            },
+          }
+        : false, // Prevent CSP blocking in local dev
+    }),
+  );
+
+  // 🖼️ Static assets (uploads/) — PDF pricelist & product images are embedded by
+  // the public storefront, so they must be frameable. Helmet sets headers on
+  // every response, so re-assert the relaxed framing policy for static media.
+  // The API's JSON routes never reach this handler, so they stay denied above.
+  app.use(
+    '/uploads',
+    helmet({
+      xFrameOptions: false,
+      // Must be re-stated: a fresh helmet() defaults this to 'same-origin',
+      // which would block the storefront from loading /uploads images.
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      contentSecurityPolicy: {
+        directives: {
+          frameAncestors: [
+            "'self'",
+            'https://anandam.id',
+            'https://*.anandam.id',
+            'https://*.anandamcomputer.com',
+          ],
+        },
+      },
     }),
   );
 
