@@ -21,11 +21,11 @@ import { RegisterDto } from './dto/register.dto';
 import { GoogleRegisterPhoneDto } from './dto/google-register-phone.dto';
 import { OtpChannel, DEFAULT_OTP_CHANNEL } from './otp-channel';
 
-/** Resolve channel dari request; jika kosong → email (No. 1), kecuali body
- *  hanya membawa phone (kompatibilitas lama → whatsapp). */
+/** Resolve channel dari request; jika kosong → whatsapp (No. 1 / primary),
+ *  kecuali caller secara spesifik meminta email (preferEmail). */
 export function resolveOtpChannel(
   channel?: string,
-  hasEmail?: boolean,
+  preferEmail?: boolean,
 ): OtpChannel {
   if (channel === 'whatsapp' || channel === OtpChannel.WHATSAPP) {
     return OtpChannel.WHATSAPP;
@@ -33,12 +33,10 @@ export function resolveOtpChannel(
   if (channel === 'email' || channel === OtpChannel.EMAIL) {
     return OtpChannel.EMAIL;
   }
-  // channel tidak dikirim → default email, tapi pertahankan perilaku lama
-  // untuk caller lama yang hanya mengirim phone_number (WhatsApp).
-  if (hasEmail === false) {
-    return OtpChannel.WHATSAPP;
+  if (preferEmail) {
+    return OtpChannel.EMAIL;
   }
-  return DEFAULT_OTP_CHANNEL;
+  return DEFAULT_OTP_CHANNEL; // OtpChannel.WHATSAPP
 }
 
 @Injectable()
@@ -97,6 +95,86 @@ export class UserService {
     return this.whatsappService.sendOtp(user.phone_number, code);
   }
 
+  /**
+   * Kirim OTP dengan fallback otomatis:
+   * Prioritas 1: WhatsApp (default). Jika pengiriman gagal (error/timeout),
+   * otomatis fallback ke Email (jika email tersedia).
+   * Sebaliknya, jika preferredChannel = EMAIL tapi gagal,
+   * otomatis fallback ke WhatsApp (jika nomor HP tersedia).
+   */
+  private async deliverOtpWithFallback(
+    user: User,
+    code: string,
+    preferredChannel: OtpChannel = OtpChannel.WHATSAPP,
+  ): Promise<{ channel: OtpChannel; success: boolean; fallbackOccurred: boolean }> {
+    if (preferredChannel === OtpChannel.WHATSAPP) {
+      let waSuccess = false;
+      if (user.phone_number) {
+        try {
+          const waPromise = this.deliverOtp(user, code, OtpChannel.WHATSAPP);
+          const timeoutPromise = new Promise<boolean>((resolve) =>
+            setTimeout(() => resolve(false), 7000),
+          );
+          waSuccess = await Promise.race([waPromise, timeoutPromise]);
+        } catch (err: any) {
+          this.logger.warn(`WhatsApp OTP error: ${err?.message}`);
+          waSuccess = false;
+        }
+      }
+
+      if (waSuccess) {
+        return { channel: OtpChannel.WHATSAPP, success: true, fallbackOccurred: false };
+      }
+
+      // WhatsApp gagal / timeout → Otomatis fallback ke Email jika ada email
+      this.logger.warn(
+        `[OTP FALLBACK] WhatsApp OTP gagal ke ${user.phone_number}. Melakukan fallback ke Email (${user.email})...`,
+      );
+
+      if (user.email) {
+        const emailSuccess = await this.deliverOtp(user, code, OtpChannel.EMAIL);
+        if (emailSuccess) {
+          user.otp_channel = OtpChannel.EMAIL;
+          await this.userRepo.save(user);
+          return { channel: OtpChannel.EMAIL, success: true, fallbackOccurred: true };
+        }
+      }
+
+      return { channel: OtpChannel.WHATSAPP, success: false, fallbackOccurred: false };
+    }
+
+    // Jika preferredChannel === EMAIL:
+    let emailSuccess = false;
+    if (user.email) {
+      try {
+        emailSuccess = await this.deliverOtp(user, code, OtpChannel.EMAIL);
+      } catch (err: any) {
+        this.logger.warn(`Email OTP error: ${err?.message}`);
+        emailSuccess = false;
+      }
+    }
+
+    if (emailSuccess) {
+      return { channel: OtpChannel.EMAIL, success: true, fallbackOccurred: false };
+    }
+
+    // Email gagal → Fallback ke WhatsApp jika ada nomor HP
+    this.logger.warn(
+      `[OTP FALLBACK] Email OTP gagal ke ${user.email}. Melakukan fallback ke WhatsApp (${user.phone_number})...`,
+    );
+
+    if (user.phone_number) {
+      const waSuccess = await this.deliverOtp(user, code, OtpChannel.WHATSAPP);
+      if (waSuccess) {
+        user.otp_channel = OtpChannel.WHATSAPP;
+        await this.userRepo.save(user);
+        return { channel: OtpChannel.WHATSAPP, success: true, fallbackOccurred: true };
+      }
+    }
+
+    return { channel: OtpChannel.EMAIL, success: false, fallbackOccurred: false };
+  }
+
   constructor(
     @InjectRepository(User)
     private userRepo: Repository<User>,
@@ -112,7 +190,7 @@ export class UserService {
 
   // ================= REGISTER =================
   async register(dto: RegisterDto) {
-    // 🔒 Channel default = email (No.1); user bisa pilih whatsapp (No.2).
+    // 🔒 Channel default = WhatsApp (No.1); user bisa pilih email / sistem fallback ke email (No.2).
     const channel = resolveOtpChannel(dto.channel);
 
     const formattedPhone = this.whatsappService.formatPhoneNumber(
@@ -156,22 +234,24 @@ export class UserService {
 
     const savedUser = await this.userRepo.save(newUser);
 
-    // 🔒 Kirim OTP sesuai channel (email default / whatsapp pilihan kedua).
-    // Non-blocking agar registrasi tetap cepat.
-    this.deliverOtp(savedUser, otpCode, channel).catch((err) =>
-      this.logger.error(`Gagal kirim register OTP: ${err?.message}`),
-    );
+    // 🔒 Kirim OTP: Utama WhatsApp, jika gagal otomatis fallback ke Email.
+    const delivery = await this.deliverOtpWithFallback(savedUser, otpCode, channel);
+
+    let message = 'Registrasi berhasil. Silakan verifikasi kode OTP yang dikirim ke WhatsApp Anda.';
+    if (delivery.fallbackOccurred && delivery.channel === OtpChannel.EMAIL) {
+      message = 'Registrasi berhasil. Pengiriman OTP ke WhatsApp terkendala, kode OTP telah dikirimkan ke email Anda.';
+    } else if (delivery.channel === OtpChannel.EMAIL) {
+      message = 'Registrasi berhasil. Silakan verifikasi kode OTP yang dikirim ke email Anda.';
+    } else if (!delivery.success) {
+      message = 'Registrasi berhasil. Pengiriman kode OTP mengalami kendala, silakan gunakan tombol Kirim Ulang OTP.';
+    }
 
     return {
       status: 'NEED_VERIFICATION',
-      channel,
-      email: channel === OtpChannel.EMAIL ? savedUser.email : undefined,
-      phone_number:
-        channel === OtpChannel.WHATSAPP ? savedUser.phone_number : undefined,
-      message:
-        channel === OtpChannel.EMAIL
-          ? 'Registrasi berhasil. Silakan verifikasi kode OTP yang dikirim ke email Anda.'
-          : 'Registrasi berhasil. Silakan verifikasi OTP WhatsApp Anda.',
+      channel: delivery.channel,
+      phone_number: savedUser.phone_number,
+      email: savedUser.email,
+      message,
     };
   }
 
@@ -256,26 +336,28 @@ export class UserService {
       throw new UnauthorizedException('Akun Anda dinonaktifkan');
 
     // Cek verifikasi kontak — OTP dikirim via channel pilihan
-    // (default email / No.2 whatsapp).
+    // (default WhatsApp No.1 / fallback Email No.2).
     if (!user.is_whatsapp_verified) {
       const otpCode = this.setNewOtp(user, channel);
       await this.userRepo.save(user);
 
-      // Kirim OTP (non-blocking)
-      this.deliverOtp(user, otpCode, channel).catch((err) =>
-        this.logger.error(`Gagal kirim login OTP: ${err?.message}`),
-      );
+      // Kirim OTP dengan fallback otomatis (WhatsApp utama, jika gagal Email)
+      const delivery = await this.deliverOtpWithFallback(user, otpCode, channel);
+
+      let message =
+        delivery.channel === OtpChannel.WHATSAPP
+          ? 'Nomor WhatsApp belum terverifikasi. Kode OTP telah dikirim ke WhatsApp Anda.'
+          : 'Silakan verifikasi kode OTP yang dikirim ke email Anda.';
+      if (delivery.fallbackOccurred && delivery.channel === OtpChannel.EMAIL) {
+        message = 'Pengiriman OTP ke WhatsApp terkendala, kode OTP telah dikirimkan ke email Anda.';
+      }
 
       return {
         status: 'NEED_VERIFICATION',
-        channel,
-        email: channel === OtpChannel.EMAIL ? user.email : undefined,
-        phone_number:
-          channel === OtpChannel.WHATSAPP ? user.phone_number : undefined,
-        message:
-          channel === OtpChannel.EMAIL
-            ? 'Silakan verifikasi kode OTP yang dikirim ke email Anda.'
-            : 'Nomor WhatsApp belum terverifikasi. OTP baru telah dikirim.',
+        channel: delivery.channel,
+        phone_number: user.phone_number,
+        email: user.email,
+        message,
       };
     }
 
@@ -315,13 +397,22 @@ export class UserService {
     }
 
     let user: User | null = null;
-    if (channel === OtpChannel.WHATSAPP) {
-      user = await this.findUserByPhone(identifier);
-    } else {
+    if (identifier.includes('@')) {
       user = await this.userRepo.findOne({
         where: { email: identifier.toLowerCase().trim() },
         relations: ['addresses'],
       });
+      if (!user) {
+        user = await this.findUserByPhone(identifier);
+      }
+    } else {
+      user = await this.findUserByPhone(identifier);
+      if (!user) {
+        user = await this.userRepo.findOne({
+          where: { email: identifier.toLowerCase().trim() },
+          relations: ['addresses'],
+        });
+      }
     }
 
     if (!user) {
@@ -337,11 +428,7 @@ export class UserService {
     const attempts = Number(user.whatsapp_otp_attempts || 0) + 1;
     user.whatsapp_otp_attempts = attempts;
 
-    // Kode harus dikirim ke channel yang sama (null = OTP legacy = whatsapp).
-    const channelOk =
-      !user.otp_channel || user.otp_channel === channel;
-
-    if (!channelOk || user.whatsapp_otp !== otp) {
+    if (user.whatsapp_otp !== otp) {
       if (attempts >= UserService.MAX_OTP_ATTEMPTS) {
         user.whatsapp_otp = null;
         user.whatsapp_otp_expires = null;
@@ -412,53 +499,57 @@ export class UserService {
 
   // ================= RESEND OTP =================
   /**
-   * Kirim ulang OTP dual-channel.
-   * - channel 'email'    → identifier = email user
-   * - channel 'whatsapp' → identifier = nomor WhatsApp
+   * Kirim ulang OTP dual-channel dengan fallback otomatis.
+   * Prioritas 1: WhatsApp (default). Jika pengiriman gagal, fallback ke Email.
    */
   async resendOtp(identifier: string, channel: OtpChannel = DEFAULT_OTP_CHANNEL) {
     if (!identifier) {
-      throw new BadRequestException(
-        channel === OtpChannel.WHATSAPP
-          ? 'Nomor WhatsApp wajib diisi!'
-          : 'Email wajib diisi!',
-      );
+      throw new BadRequestException('Email atau nomor WhatsApp wajib diisi!');
     }
 
     let user: User | null = null;
-    if (channel === OtpChannel.WHATSAPP) {
-      user = await this.findUserByPhone(identifier);
-    } else {
+    if (identifier.includes('@')) {
       user = await this.userRepo.findOne({
         where: { email: identifier.toLowerCase().trim() },
       });
+      if (!user) {
+        user = await this.findUserByPhone(identifier);
+      }
+    } else {
+      user = await this.findUserByPhone(identifier);
+      if (!user) {
+        user = await this.userRepo.findOne({
+          where: { email: identifier.toLowerCase().trim() },
+        });
+      }
     }
 
     if (!user) {
-      throw new UnauthorizedException(
-        channel === OtpChannel.WHATSAPP
-          ? 'User dengan nomor WhatsApp tersebut tidak ditemukan!'
-          : 'User dengan email tersebut tidak ditemukan!',
-      );
+      throw new UnauthorizedException('User tidak ditemukan!');
     }
 
     const otpCode = this.setNewOtp(user, channel);
     await this.userRepo.save(user);
 
-    const sent = await this.deliverOtp(user, otpCode, channel);
-    if (!sent) {
+    const delivery = await this.deliverOtpWithFallback(user, otpCode, channel);
+    if (!delivery.success) {
       throw new BadRequestException(
-        channel === OtpChannel.WHATSAPP
+        delivery.channel === OtpChannel.WHATSAPP
           ? 'Gagal mengirim WhatsApp OTP. Silakan coba lagi.'
           : 'Gagal mengirim email OTP. Silakan coba lagi.',
       );
     }
 
     return {
+      channel: delivery.channel,
       message:
-        channel === OtpChannel.EMAIL
-          ? 'Kode OTP baru berhasil dikirim ke email Anda.'
-          : 'Kode OTP baru berhasil dikirim ke WhatsApp Anda.',
+        delivery.channel === OtpChannel.WHATSAPP
+          ? (delivery.fallbackOccurred
+            ? 'Pengiriman email terkendala. Kode OTP baru berhasil dikirim ke WhatsApp Anda.'
+            : 'Kode OTP baru berhasil dikirim ke WhatsApp Anda.')
+          : (delivery.fallbackOccurred
+            ? 'Pengiriman WhatsApp terkendala. Kode OTP baru berhasil dikirim ke email Anda.'
+            : 'Kode OTP baru berhasil dikirim ke email Anda.'),
     };
   }
 

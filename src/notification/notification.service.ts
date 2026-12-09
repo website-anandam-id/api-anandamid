@@ -6,6 +6,7 @@ import { Notification, NotificationType } from './entities/notification.entity';
 import { NotificationGateway } from './notification.gateway';
 import { User } from '../user/entities/user.entity';
 import { EmailService } from './email.service';
+import { WhatsappService } from './whatsapp.service';
 
 // ── Copy template pesan ala Shopee/Gojek ──────────────────────────────────
 
@@ -229,6 +230,7 @@ export class NotificationService {
     private readonly gateway: NotificationGateway,
     private readonly configService: ConfigService,
     private readonly emailService: EmailService,
+    private readonly whatsappService: WhatsappService,
   ) {
     this.frontendUrl =
       this.configService.get<string>('FRONTEND_URL') ?? 'https://anandam.id';
@@ -370,12 +372,87 @@ export class NotificationService {
     }
   }
 
+  // ── Internal: kirim WhatsApp notifikasi order ─────────────────────────────
+
+  /**
+   * Mengambil nomor WhatsApp user dari DB lalu mengirim pesan WhatsApp notifikasi order.
+   * Fire-and-forget — tidak akan crash atau memblokir flow utama.
+   */
+  private async dispatchOrderWhatsapp(
+    userId: string,
+    order: { id: string; invoice_number: string; courier_name?: string | null },
+    status: string,
+  ): Promise<void> {
+    try {
+      const user = await this.userRepo.findOne({
+        where: { id: userId },
+        select: ['id', 'full_name', 'phone_number'],
+      });
+
+      if (!user?.phone_number) {
+        this.logger.warn(
+          `[WHATSAPP] User tidak ditemukan atau tidak punya nomor WhatsApp | userId=${userId}`,
+        );
+        return;
+      }
+
+      const { title, body } = getOrderNotifTemplate(
+        status,
+        order.invoice_number,
+        order.courier_name ?? undefined,
+      );
+
+      const firstName = user.full_name?.split(' ')[0] ?? 'Pelanggan';
+      const inv = order.invoice_number ? `#${order.invoice_number}` : '';
+
+      const lines = [
+        `*Halo, ${firstName}!* 👋`,
+        ``,
+        `*${title}*`,
+        body,
+        ``,
+        `📦 *No. Pesanan:* ${inv}`,
+        `📊 *Status:* *${status}*`,
+      ];
+
+      if (order.courier_name) {
+        lines.push(`🚚 *Kurir:* ${order.courier_name}`);
+      }
+
+      lines.push(
+        ``,
+        `Pantau pesananmu di website kami:`,
+        `${this.frontendUrl}/orders`,
+        ``,
+        `_Terima kasih telah berbelanja di Anandam Computer!_ 🙏`,
+      );
+
+      const waText = lines.join('\n');
+      const success = await this.whatsappService.sendMessage(user.phone_number, waText);
+
+      if (success) {
+        this.logger.log(
+          `[WHATSAPP] Notifikasi order terkirim ke ${user.phone_number} | invoice=${order.invoice_number} status=${status}`,
+        );
+      } else {
+        this.logger.warn(
+          `[WHATSAPP] Gagal kirim notifikasi order ke ${user.phone_number} | invoice=${order.invoice_number} status=${status}`,
+        );
+      }
+    } catch (err: any) {
+      this.logger.error(
+        `[WHATSAPP] dispatchOrderWhatsapp FATAL | userId=${userId} invoice=${order.invoice_number} status=${status} | ${err?.message}`,
+      );
+    }
+  }
+
   // ── Welcome Voucher (on new user register) ────────────────────────────────
 
   /**
    * Dipanggil setelah user baru berhasil register.
    * Jika ada voucher NEW_USER aktif di DB, kode voucher disertakan dalam notif.
    * Jika tidak ada, notif tetap terkirim dengan pesan selamat datang umum.
+   * Dikirim via: Web Push (DB/WS) + WhatsApp.
    */
   async sendWelcomeVoucherNotif(
     userId: string,
@@ -392,6 +469,31 @@ export class NotificationService {
       voucher_code: voucherCode ?? null,
     });
 
+    // Kirim notifikasi WhatsApp welcome (fire-and-forget)
+    try {
+      const user = await this.userRepo.findOne({
+        where: { id: userId },
+        select: ['id', 'phone_number'],
+      });
+      if (user?.phone_number) {
+        const waMsg = [
+          `*Halo, ${firstName}! Selamat datang di Anandam Computer!* 🎉`,
+          ``,
+          voucherCode
+            ? `Kamu mendapatkan voucher diskon pelanggan baru! Gunakan kode voucher: *${voucherCode}* saat checkout.`
+            : `Terima kasih telah bergabung dengan Anandam Computer. Temukan produk dan penawaran terbaik di toko kami!`,
+          ``,
+          `Kunjungi website: ${this.frontendUrl}`,
+          `_Selamat berbelanja!_ 🛍️`,
+        ].join('\n');
+        this.whatsappService.sendMessage(user.phone_number, waMsg).catch((err: any) => {
+          this.logger.warn(`[WHATSAPP] Welcome voucher WA failed: ${err?.message}`);
+        });
+      }
+    } catch (e: any) {
+      this.logger.warn(`[NOTIF] Welcome voucher WA error: ${e?.message}`);
+    }
+
     this.logger.log(`[NOTIF] Welcome voucher sent → userId=${userId} voucher=${voucherCode ?? 'none'}`);
   }
 
@@ -399,8 +501,9 @@ export class NotificationService {
 
   /**
    * Dipanggil setiap kali status pesanan berubah.
-   * - Push WebSocket: semua status
-   * - Kirim email: SEMUA status (dari dibuat sampai selesai)
+   * - Push WebSocket + DB: semua status
+   * - Kirim Email: SEMUA status
+   * - Kirim WhatsApp: SEMUA status
    *
    * order param: minimal butuh { id, invoice_number, user_id, courier_name? }
    */
@@ -433,8 +536,13 @@ export class NotificationService {
       });
     }
 
+    // 3. Kirim WhatsApp untuk SEMUA perubahan status (fire-and-forget)
+    this.dispatchOrderWhatsapp(userId, order, newStatus).catch((err: any) => {
+      this.logger.error(`[WHATSAPP] Unhandled dispatch error | userId=${userId} status=${newStatus} | ${err?.message}`);
+    });
+
     this.logger.log(
-      `[NOTIF] Order status notif → userId=${userId} order=${order.invoice_number} status=${newStatus} email=${EMAIL_TRIGGER_STATUSES.has(newStatus) ? 'YES' : 'NO'}`,
+      `[NOTIF] Order status notif → userId=${userId} order=${order.invoice_number} status=${newStatus} email=YES whatsapp=YES`,
     );
   }
 

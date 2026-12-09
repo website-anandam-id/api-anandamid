@@ -15,10 +15,10 @@ export class LoginDto {
 
   @ApiPropertyOptional({
     description:
-      'Channel OTP bila akun belum terverifikasi. Default: email (No.1). Pilihan kedua: whatsapp.',
+      'Channel OTP bila akun belum terverifikasi. Default: whatsapp (No.1). Fallback: email.',
     enum: OtpChannel,
-    example: OtpChannel.EMAIL,
-    default: OtpChannel.EMAIL,
+    example: OtpChannel.WHATSAPP,
+    default: OtpChannel.WHATSAPP,
   })
   @IsOptional()
   @IsEnum(OtpChannel, { message: 'channel harus "email" atau "whatsapp"' })

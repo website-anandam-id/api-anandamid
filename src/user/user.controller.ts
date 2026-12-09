@@ -37,8 +37,8 @@ export class UserController {
 
     @Post('login')
     async login(@Body() body: LoginDto) {
-        // Default channel OTP = email (No.1); pilihan kedua = whatsapp.
-        const channel = resolveOtpChannel(body.channel, true);
+        // Default channel OTP = whatsapp (No.1); pilihan kedua = email.
+        const channel = resolveOtpChannel(body.channel, false);
         return this.userService.login(body.email, body.password, channel);
     }
 
@@ -60,14 +60,16 @@ export class UserController {
 
     @Post('verify-otp')
     async verifyOtp(@Body() body: VerifyOtpDto) {
-        const channel = resolveOtpChannel(body.channel, !!body.email);
+        const cleanEmail = body.email && body.email.trim().length > 0 ? body.email.trim() : undefined;
+        const cleanPhone = body.phone_number && body.phone_number.trim().length > 0 ? body.phone_number.trim() : undefined;
+        const channel = resolveOtpChannel(body.channel, !cleanPhone && !!cleanEmail);
         const identifier =
-            channel === OtpChannel.WHATSAPP ? body.phone_number : body.email;
+            channel === OtpChannel.WHATSAPP
+                ? (cleanPhone || cleanEmail)
+                : (cleanEmail || cleanPhone);
         if (!identifier) {
             throw new BadRequestException(
-                channel === OtpChannel.WHATSAPP
-                    ? 'phone_number wajib diisi untuk verifikasi via WhatsApp'
-                    : 'email wajib diisi untuk verifikasi via Email OTP',
+                'Nomor WhatsApp atau email wajib diisi untuk verifikasi OTP',
             );
         }
         return this.userService.verifyOtp(identifier, body.otp, channel);
@@ -75,14 +77,16 @@ export class UserController {
 
     @Post('resend-otp')
     async resendOtp(@Body() body: ResendOtpDto) {
-        const channel = resolveOtpChannel(body.channel, !!body.email);
+        const cleanEmail = body.email && body.email.trim().length > 0 ? body.email.trim() : undefined;
+        const cleanPhone = body.phone_number && body.phone_number.trim().length > 0 ? body.phone_number.trim() : undefined;
+        const channel = resolveOtpChannel(body.channel, !cleanPhone && !!cleanEmail);
         const identifier =
-            channel === OtpChannel.WHATSAPP ? body.phone_number : body.email;
+            channel === OtpChannel.WHATSAPP
+                ? (cleanPhone || cleanEmail)
+                : (cleanEmail || cleanPhone);
         if (!identifier) {
             throw new BadRequestException(
-                channel === OtpChannel.WHATSAPP
-                    ? 'phone_number wajib diisi untuk kirim ulang via WhatsApp'
-                    : 'email wajib diisi untuk kirim ulang via Email OTP',
+                'Nomor WhatsApp atau email wajib diisi untuk kirim ulang OTP',
             );
         }
         return this.userService.resendOtp(identifier, channel);

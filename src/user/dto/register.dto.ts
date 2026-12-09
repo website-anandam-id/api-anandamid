@@ -29,10 +29,10 @@ export class RegisterDto {
   phone_number: string;
 
   @ApiPropertyOptional({
-    description: 'Channel pengiriman OTP. Default: email (No.1). Pilihan kedua: whatsapp.',
+    description: 'Channel pengiriman OTP. Default: whatsapp (No.1). Fallback: email.',
     enum: OtpChannel,
-    example: OtpChannel.EMAIL,
-    default: OtpChannel.EMAIL,
+    example: OtpChannel.WHATSAPP,
+    default: OtpChannel.WHATSAPP,
   })
   @IsOptional()
   @IsEnum(OtpChannel, { message: 'channel harus "email" atau "whatsapp"' })

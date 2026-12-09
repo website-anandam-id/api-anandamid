@@ -96,4 +96,63 @@ export class WhatsappService {
       return false;
     }
   }
+
+  /**
+   * Kirim pesan teks umum via FONTE.
+   * Dipakai notifikasi order, dsb. (bukan OTP).
+   */
+  async sendMessage(phone: string, message: string): Promise<boolean> {
+    const formattedPhone = this.formatPhoneNumber(phone);
+    if (!formattedPhone) {
+      this.logger.error('Format nomor WhatsApp tidak valid!');
+      return false;
+    }
+    if (!this.apiKey) {
+      this.logger.error(
+        'Gagal mengirim WhatsApp: API Key FONTE belum dikonfigurasi.',
+      );
+      return false;
+    }
+
+    const payload = {
+      target: formattedPhone,
+      message,
+      countryCode: '62',
+      name: this.senderName,
+    };
+
+    try {
+      const response = await fetch(this.apiUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: this.apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok || data?.status !== true) {
+        this.logger.error(
+          'Gagal kirim WA ke ' +
+            formattedPhone +
+            ' via FONTE. HTTP ' +
+            response.status +
+            '. ' +
+            JSON.stringify(data),
+        );
+        return false;
+      }
+
+      this.logger.log(
+        'WA berhasil ke ' + formattedPhone + ' via FONTE. ID: ' + data.id,
+      );
+      return true;
+    } catch (error: any) {
+      this.logger.error(
+        `Error kirim WA via FONTE ke ${formattedPhone}: ${error?.message || error}`,
+      );
+      return false;
+    }
+  }
 }

@@ -1,10 +1,10 @@
 /**
  * Channel pengiriman OTP.
- * Prioritas produk: 1) EMAIL (default), 2) WHATSAPP (pilihan kedua).
+ * Prioritas produk: 1) WHATSAPP (default), 2) EMAIL (fallback).
  */
 export enum OtpChannel {
-  EMAIL = 'email',
   WHATSAPP = 'whatsapp',
+  EMAIL = 'email',
 }
 
-export const DEFAULT_OTP_CHANNEL = OtpChannel.EMAIL;
+export const DEFAULT_OTP_CHANNEL = OtpChannel.WHATSAPP;
